@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Reporting & Database Management
+- HTML rapor üretimi
+- PDF export
+- JSON export
+- Findings database'i (SQLite)
+- Report templates
+"""
+
+import json
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+from core.ui import section, hdr, ok, warn, err, info, ask, C
+from core.config import Config
+from core.logger import FINDINGS
+
+
+def init_database():
+    """SQLite veritabanını başlat."""
+    db_path = Config.CASES_DIR / "findings.db"
+    conn = sqlite3.connect(str(db_path))
+    c = conn.cursor()
+    
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS findings (
+            id INTEGER PRIMARY KEY,
+            case_name TEXT,
+            finding_type TEXT,
+            description TEXT,
+            severity TEXT,
+            timestamp DATETIME,
+            evidence TEXT
+        )
+    """)
+    
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS cases (
+            id INTEGER PRIMARY KEY,
+            name TEXT UNIQUE,
+            target TEXT,
+            created_at DATETIME,
+            updated_at DATETIME,
+            status TEXT
+        )
+    """)
+    
+    conn.commit()
+    return conn
+
+
+def save_findings_to_db(case_name, findings_list):
+    """Findings'leri veritabanına kaydet."""
+    try:
+        conn = init_database()
+        c = conn.cursor()
+        
+        for finding in findings_list:
+            c.execute("""
+                INSERT INTO findings (case_name, finding_type, description, severity, timestamp, evidence)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (
+                case_name,
+                finding.get("type", "Unknown"),
+                finding.get("description", ""),
+                finding.get("severity", "Medium"),
+                datetime.now().isoformat(),
+                json.dumps(finding.get("evidence", {}))
+            ))
+        
+        conn.commit()
+        conn.close()
+        ok("Findings veritabanına kaydedildi")
+    except Exception as e:
+        err(f"Database error: {e}")
+
+
+def generate_html_report(case_name, findings_list):
+    """HTML rapor üret."""
+    html = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <meta charset="UTF-8">
+        <title>Kernel-CLI Report: {case_name}</title>
+        <style>
+            body {{ font-family: Arial, sans-serif; margin: 20px; background: #f5f5f5; }}
+            .header {{ background: #2c3e50; color: white; padding: 20px; border-radius: 5px; }}
+            .finding {{ margin: 15px 0; padding: 15px; background: white; border-left: 4px solid #3498db; border-radius: 3px; }}
+            .critical {{ border-left-color: #e74c3c; }}
+            .high {{ border-left-color: #f39c12; }}
+            .medium {{ border-left-color: #f1c40f; }}
+            .low {{ border-left-color: #27ae60; }}
+            .severity {{ display: inline-block; padding: 5px 10px; border-radius: 3px; color: white; font-weight: bold; }}
+            .severity.critical {{ background: #e74c3c; }}
+            .severity.high {{ background: #f39c12; }}
+            .severity.medium {{ background: #f1c40f; color: black; }}
+            .severity.low {{ background: #27ae60; }}
+            table {{ width: 100%; border-collapse: collapse; margin: 10px 0; }}
+            th, td {{ padding: 10px; text-align: left; border-bottom: 1px solid #ddd; }}
+            th {{ background: #ecf0f1; font-weight: bold; }}
+            .footer {{ margin-top: 30px; padding-top: 20px; border-top: 1px solid #ddd; text-align: center; color: #7f8c8d; font-size: 12px; }}
+        </style>
+    </head>
+    <body>
+        <div class="header">
+            <h1>🔒 Kernel-CLI Penetration Test Report</h1>
+            <p><strong>Case:</strong> {case_name}</p>
+            <p><strong>Generated:</strong> {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}</p>
+        </div>
+        
+        <h2>Executive Summary</h2>
+        <p>This report contains {len(findings_list)} findings from the security assessment.</p>
+        
+        <h2>Findings</h2>
+    """
+    
+    # Findings'leri severity'ye göre grupla
+    by_severity = {}
+    for f in findings_list:
+        sev = f.get("severity", "Medium").lower()
+        if sev not in by_severity:
+            by_severity[sev] = []
+        by_severity[sev].append(f)
+    
+    # Her finding'i ekle
+    for i, finding in enumerate(findings_list, 1):
+        sev = finding.get("severity", "Medium").lower()
+        html += f"""
+        <div class="finding {sev}">
+            <h3>#{i} - {finding.get('description', 'Unknown')}</h3>
+            <p><span class="severity {sev}">{finding.get('severity', 'Medium')}</span></p>
+            <table>
+                <tr><th>Type</th><td>{finding.get('type', 'Unknown')}</td></tr>
+                <tr><th>Evidence</th><td>{finding.get('evidence', 'N/A')}</td></tr>
+            </table>
+        </div>
+        """
+    
+    html += """
+        <div class="footer">
+            <p>Generated by Kernel-CLI | Confidential</p>
+        </div>
+    </body>
+    </html>
+    """
+    
+    return html
+
+
+def export_html_report(case_name, findings_list):
+    """HTML raporunu dosyaya kaydet."""
+    try:
+        report_dir = Config.CASES_DIR / case_name / "reports"
+        report_dir.mkdir(parents=True, exist_ok=True)
+        
+        report_path = report_dir / f"report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.html"
+        html_content = generate_html_report(case_name, findings_list)
+        
+        with open(report_path, "w", encoding="utf-8") as f:
+            f.write(html_content)
+        
+        ok(f"HTML rapor kaydedildi: {report_path}")
+        return str(report_path)
+    except Exception as e:
+        err(f"HTML rapor oluşturulamadı: {e}")
+        return None
+
+
+def export_json_report(case_name, findings_list):
+    """JSON raporunu üret."""
+    try:
+        report_dir = Config.CASES_DIR / case_name / "reports"
+        report_dir.mkdir(parents=True, exist_ok=True)
+        
+        report_path = report_dir / f"findings_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+        
+        data = {
+            "case": case_name,
+            "generated": datetime.now().isoformat(),
+            "total_findings": len(findings_list),
+            "findings": findings_list
+        }
+        
+        with open(report_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        
+        ok(f"JSON rapor kaydedildi: {report_path}")
+        return str(report_path)
+    except Exception as e:
+        err(f"JSON rapor oluşturulamadı: {e}")
+        return None
+
+
+def export_pdf_report(case_name, findings_list):
+    """PDF raporunu üret (reportlab gerekli)."""
+    try:
+        from reportlab.lib.pagesizes import letter
+        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+        from reportlab.lib.units import inch
+        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak
+        from reportlab.lib import colors
+        
+        report_dir = Config.CASES_DIR / case_name / "reports"
+        report_dir.mkdir(parents=True, exist_ok=True)
+        
+        report_path = report_dir / f"report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+        
+        doc = SimpleDocTemplate(str(report_path), pagesize=letter)
+        story = []
+        styles = getSampleStyleSheet()
+        
+        # Başlık
+        title_style = ParagraphStyle(
+            'CustomTitle',
+            parent=styles['Heading1'],
+            fontSize=24,
+            textColor=colors.HexColor('#2c3e50'),
+            spaceAfter=30,
+        )
+        story.append(Paragraph("🔒 Kernel-CLI Penetration Test Report", title_style))
+        story.append(Paragraph(f"<b>Case:</b> {case_name}", styles['Normal']))
+        story.append(Paragraph(f"<b>Generated:</b> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", styles['Normal']))
+        story.append(Spacer(1, 0.5*inch))
+        
+        # Summary
+        story.append(Paragraph("<b>Executive Summary</b>", styles['Heading2']))
+        story.append(Paragraph(f"Total Findings: {len(findings_list)}", styles['Normal']))
+        story.append(Spacer(1, 0.3*inch))
+        
+        # Findings tablosu
+        story.append(Paragraph("<b>Findings</b>", styles['Heading2']))
+        
+        table_data = [["#", "Type", "Severity", "Description"]]
+        for i, f in enumerate(findings_list, 1):
+            table_data.append([
+                str(i),
+                f.get('type', 'Unknown')[:20],
+                f.get('severity', 'Medium'),
+                f.get('description', 'Unknown')[:40]
+            ])
+        
+        table = Table(table_data)
+        table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), colors.grey),
+            ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+            ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
+            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+            ('FONTSIZE', (0, 0), (-1, 0), 12),
+            ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
+            ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
+            ('GRID', (0, 0), (-1, -1), 1, colors.black)
+        ]))
+        story.append(table)
+        
+        doc.build(story)
+        ok(f"PDF rapor kaydedildi: {report_path}")
+        return str(report_path)
+    except ImportError:
+        warn("reportlab yüklü değil. PDF rapor oluşturulamadı.")
+        return None
+    except Exception as e:
+        err(f"PDF rapor oluşturulamadı: {e}")
+        return None
+
+
+def view_findings_from_db(case_name=None):
+    """Findings'leri veritabanından görüntüle."""
+    try:
+        conn = init_database()
+        c = conn.cursor()
+        
+        if case_name:
+            c.execute("SELECT * FROM findings WHERE case_name = ?", (case_name,))
+        else:
+            c.execute("SELECT * FROM findings")
+        
+        results = c.fetchall()
+        conn.close()
+        
+        if results:
+            ok(f"{len(results)} finding bulundu:")
+            for row in results:
+                print(f"  [{row[2]}] {row[3][:50]}")
+        else:
+            warn("Finding bulunamadı")
+        
+        return results
+    except Exception as e:
+        err(f"Database error: {e}")
+        return []
+
+
+def reporting_menu():
+    """Reporting menüsü."""
+    section("📊 RAPOR & VERİTABANI YÖNETİMİ")
+    
+    opts = {
+        "1": "HTML rapor üret",
+        "2": "JSON rapor üret",
+        "3": "PDF rapor üret",
+        "4": "Veritabanından findings görüntüle",
+        "5": "Findings'leri veritabanına kaydet",
+        "0": "Geri"
+    }
+    
+    for k, v in opts.items():
+        print(f"  {C.YELLOW}[{k}]{C.RESET} {v}")
+    
+    ch = ask("Seçim: ")
+    
+    if ch == "0":
+        return
+    
+    case_name = Config.ACTIVE_CASE or ask("Case adı: ")
+    if not case_name:
+        return
+    
+    if ch == "1":
+        findings = list(FINDINGS.values())
+        export_html_report(case_name, findings)
+    
+    elif ch == "2":
+        findings = list(FINDINGS.values())
+        export_json_report(case_name, findings)
+    
+    elif ch == "3":
+        findings = list(FINDINGS.values())
+        export_pdf_report(case_name, findings)
+    
+    elif ch == "4":
+        view_findings_from_db(case_name)
+    
+    elif ch == "5":
+        findings = list(FINDINGS.values())
+        save_findings_to_db(case_name, findings)
